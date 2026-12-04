@@ -9,9 +9,13 @@
 #include "server-common.h"   // Utility functions (tokenization, JSON, etc.)
 #include "server-task.h"     // Task structures and enums
 
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 
 // Helper function to prepare a task result before calling to_json()
 // Completion results need update() called before to_json()
@@ -73,6 +77,22 @@ jmethodID m_map_put = nullptr;
 jmethodID m_int_value = nullptr;
 jmethodID m_float_value = nullptr;
 jmethodID m_biconsumer_accept = nullptr;
+
+/**
+ * What the Java field LlamaModel.ctx points to: the server plus the thread running its loop, so that
+ * the thread can be stopped and joined before the server is freed.
+ */
+struct jllama_context {
+    server_context *server = nullptr;
+    std::thread worker;
+    std::mutex mutex;
+    std::condition_variable cond;
+    bool started = false;   // worker has attached to the JVM (or failed to)
+    bool attached = false;  // worker attached successfully
+    bool exited = false;    // worker has left the server loop
+
+    ~jllama_context() { delete server; }
+};
 
 // fields
 jfieldID f_model_pointer = nullptr;
@@ -208,8 +228,65 @@ server_context* getServerContextOrThrow(JNIEnv *env, jobject obj) {
         throwJava(env, "no model loaded");
         return nullptr;
     }
-    auto *ctx_server = reinterpret_cast<server_context *>(server_handle); // NOLINT(*-no-int-to-ptr)
-    return ctx_server;
+    auto *jctx = reinterpret_cast<jllama_context *>(server_handle); // NOLINT(*-no-int-to-ptr)
+    return jctx->server;
+}
+
+/**
+ * Body of the thread running the server loop. Attaches to the JVM (log callbacks may call into Java),
+ * reports whether that worked, runs the loop until terminated, then detaches and reports exit.
+ */
+void run_server_loop(jllama_context *jctx) {
+    JNIEnv *env = nullptr;
+    bool attached_here = false;
+    bool ok = true;
+    jint res = g_vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+    if (res == JNI_EDETACHED) {
+        ok = (g_vm->AttachCurrentThread(reinterpret_cast<void **>(&env), nullptr) == JNI_OK);
+        attached_here = ok;
+    } else if (res != JNI_OK) {
+        ok = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(jctx->mutex);
+        jctx->started = true;
+        jctx->attached = ok;
+    }
+    jctx->cond.notify_all();
+    if (ok) {
+        try {
+            jctx->server->start_loop();
+        } catch (const std::exception &e) {
+            LOG_ERR("%s: server loop failed: %s\n", __func__, e.what());
+        }
+    }
+    if (attached_here) {
+        g_vm->DetachCurrentThread();
+    }
+    {
+        std::lock_guard<std::mutex> lock(jctx->mutex);
+        jctx->exited = true;
+    }
+    jctx->cond.notify_all();
+}
+
+/**
+ * Stop the server loop and wait for its thread to finish. terminate() is repeated because
+ * server_queue::start_loop() unconditionally sets running = true when it starts, so a terminate()
+ * that lands before the loop has started would otherwise be lost.
+ */
+void stop_server_loop(jllama_context *jctx) {
+    std::unique_lock<std::mutex> lock(jctx->mutex);
+    while (!jctx->exited) {
+        lock.unlock();
+        jctx->server->terminate();
+        lock.lock();
+        jctx->cond.wait_for(lock, std::chrono::milliseconds(10), [jctx] { return jctx->exited; });
+    }
+    lock.unlock();
+    if (jctx->worker.joinable()) {
+        jctx->worker.join();
+    }
 }
 } // namespace
 
@@ -491,21 +568,30 @@ JNIEXPORT void JNICALL Java_de_kherud_llama_LlamaModel_loadModel(JNIEnv *env, jo
 
     // Note: Callbacks are set up internally during load_model(), no manual setup needed
 
-    // start the processing loop in a background thread
-    std::thread t([ctx_server]() {
-        JNIEnv *env;
-        jint res = g_vm->GetEnv((void **)&env, JNI_VERSION_1_6);
-        if (res == JNI_EDETACHED) {
-            res = g_vm->AttachCurrentThread((void **)&env, nullptr);
-            if (res != JNI_OK) {
-                throw std::runtime_error("Failed to attach thread to JVM");
-            }
-        }
-        ctx_server->start_loop();
-    });
-    t.detach();
+    // start the processing loop in a background thread; it is joined in delete()
+    auto *jctx = new jllama_context();
+    jctx->server = ctx_server;
+    try {
+        jctx->worker = std::thread(run_server_loop, jctx);
+    } catch (const std::exception &e) {
+        delete jctx;
+        throwJava(env, "could not start server thread");
+        return;
+    }
+    bool attached;
+    {
+        std::unique_lock<std::mutex> lock(jctx->mutex);
+        jctx->cond.wait(lock, [jctx] { return jctx->started; });
+        attached = jctx->attached;
+    }
+    if (!attached) {
+        stop_server_loop(jctx);
+        delete jctx;
+        throwJava(env, "could not attach server thread to the JVM");
+        return;
+    }
 
-    env->SetLongField(obj, f_model_pointer, reinterpret_cast<jlong>(ctx_server));
+    env->SetLongField(obj, f_model_pointer, reinterpret_cast<jlong>(jctx));
 }
 
 JNIEXPORT jint JNICALL Java_de_kherud_llama_LlamaModel_requestCompletion(JNIEnv *env, jobject obj, jstring jparams) {
@@ -848,13 +934,19 @@ JNIEXPORT jbyteArray JNICALL Java_de_kherud_llama_LlamaModel_decodeBytes(JNIEnv 
 }
 
 JNIEXPORT void JNICALL Java_de_kherud_llama_LlamaModel_delete(JNIEnv *env, jobject obj) {
-    server_context *ctx_server = getServerContextOrThrow(env, obj);
-    if (! ctx_server) return;
-    auto model_name = ctx_server->get_meta().model_name;
+    if (! f_model_pointer) {
+        throwJava(env, "missing initialization");
+        return;
+    }
+    jlong handle = env->GetLongField(obj, f_model_pointer);
+    if (handle == 0) return; // never loaded, or already closed
+    // clear the Java-side pointer first so nothing can reach the server while it is being freed
+    env->SetLongField(obj, f_model_pointer, 0);
+    auto *jctx = reinterpret_cast<jllama_context *>(handle); // NOLINT(*-no-int-to-ptr)
+    auto model_name = jctx->server->get_meta().model_name;
     LOG_INF("%s: deleting llama model %s, terminating server...\n", __func__, model_name.c_str());
-    ctx_server->get_queue_tasks().terminate();
-    ctx_server->terminate();
-    delete ctx_server;
+    stop_server_loop(jctx);
+    delete jctx;
     LOG_INF("%s: deleted server for llama model '%s'\n", __func__, model_name.c_str());
 }
 

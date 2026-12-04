@@ -115,8 +115,11 @@ public class LlamaModel implements AutoCloseable {
 	 */
 	public static native void setLogger(LogFormat format, @Nullable BiConsumer<LogLevel, String> callback);
 
+	/**
+	 * Stops the server loop, waits for it to finish and frees the native model. Safe to call more than once.
+	 */
 	@Override
-	public void close() {
+	public synchronized void close() {
 		delete();
 	}
 
